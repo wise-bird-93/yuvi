@@ -2,6 +2,7 @@ import { CodeEditorPanel } from "./CodeEditorPanel";
 import { CopilotPanel } from "./CopilotPanel";
 import { ProblemPanel } from "./ProblemPanel";
 import { RoomHeader } from "./RoomHeader";
+
 import { SquadPanel } from "./SquadPanel";
 import { TeamChatPanel } from "./TeamChatPanel";
 import { io } from "socket.io-client";
@@ -9,6 +10,7 @@ import { useState, useRef, useEffect } from "react";
 import { useAuth } from "@/features/auth/context/AuthProvider";
 import { BACKEND_URL } from "@/shared/constants/config";
 import { recordRoomJoin } from "@/features/dashboard/lib/dashboard-storage";
+import RemoteVideo from "./remoteVideo";
 
 export function RoomPage() {
   const { user } = useAuth();
@@ -23,10 +25,16 @@ export function RoomPage() {
   const [myInfo, setMyInfo] = useState<any>(null);
   const [messages, setMessages] = useState<any[]>([]);
   const [remoteCursors, setRemoteCursors] = useState<any[]>([]);
+  const [micEnabled, setMicEnabled] = useState(false);
+  const [videoEnabled, setVideoEnabled] = useState(false);
   
   const isRemoteChange = useRef(false);
   const socketRef = useRef<any>(null);
   const localStreamRef = useRef<MediaStream | null> (null);
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [remoteStreams, setRemoteStreams] = useState<
+    Map<string, MediaStream>
+  >(new Map());
   const peersRef = useRef<Map<string, RTCPeerConnection>>(
     new Map()
   );
@@ -57,26 +65,7 @@ export function RoomPage() {
     });
   };
 
-  useEffect(() => {
-    const initMedia = async() => {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: false,
-        });
-
-        stream.getAudioTracks().forEach((track) => {
-          track.enabled = true;
-        });
-
-        localStreamRef.current = stream;
-        console.log("microphone connected");
-      } catch(error) {
-        console.error("microphone access denied",error);
-      }
-    };
-    initMedia();
-  }, []);
+  
 
   const createPeerConnection = (targetId: string) => {
     const peer = new RTCPeerConnection({
@@ -101,35 +90,45 @@ export function RoomPage() {
       });
     }
 
-    peer.onicecandidate = (event) => {
-      if (event.candidate) {
+    peer.onnegotiationneeded = async () => {
+      console.log("🔥 Negotiation needed with", targetId);
+
+      try {
+        const offer = await peer.createOffer();
+
+        await peer.setLocalDescription(offer);
+
         socketRef.current.emit("webrtc-signal", {
           targetId,
           signal: {
-            type: "ice-candidate",
-            candidate: event.candidate,
+            type: "offer",
+            offer,
           },
         });
+
+        console.log("✅ Renegotiation offer sent");
+      } catch (err) {
+        console.error(err);
       }
     };
 
     peer.ontrack = (event) => {
       console.log("Remote track received");
-      console.log("Track kind:", event.track.kind);
-      console.log("Track enabled:", event.track.enabled);
-      console.log("Track readyState:", event.track.readyState);
 
       const remoteStream = event.streams[0];
 
-      console.log("Audio tracks:", remoteStream.getAudioTracks());
-
+      // Play audio
       const audio = new Audio();
       audio.srcObject = remoteStream;
       audio.autoplay = true;
+      audio.play().catch(console.error);
 
-      audio.play()
-        .then(() => console.log("🔊 Audio playing"))
-        .catch((err) => console.error("Play error:", err));
+      // Show video
+      setRemoteStreams(prev => {
+          const next = new Map(prev);
+          next.set(targetId, remoteStream);
+          return next;
+      });
     };
 
     peersRef.current.set(targetId, peer);
@@ -384,23 +383,134 @@ export function RoomPage() {
   };
 
   // Handle local microphone toggle
-  const handleMicToggle = (micState: boolean) => {
-    localStreamRef.current?.getAudioTracks().forEach((track) => {
-      track.enabled = micState;
-    });
+  const handleMicToggle = async (micState: boolean) => {
+    try {
+      // Turning microphone ON
+      if (micState) {
+        if (!localStreamRef.current) {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: false,
+          });
 
-    if (joined && roomId) {
-      socketRef.current.emit("mic-toggle", { roomId, mic: micState });
+          localStreamRef.current = stream;
+
+          // Add audio track to every existing peer
+          const audioTrack = stream.getAudioTracks()[0];
+
+          peersRef.current.forEach((peer) => {
+            const alreadyAdded = peer
+              .getSenders()
+              .some((sender) => sender.track?.kind === "audio");
+
+            if (!alreadyAdded) {
+              peer.addTrack(audioTrack, stream);
+            }
+          });
+          console.log("Audio track added to peer");
+        } else {
+          localStreamRef.current
+            .getAudioTracks()
+            .forEach((track) => (track.enabled = true));
+        }
+      }
+
+      // Turning microphone OFF
+      else {
+        localStreamRef.current
+          ?.getAudioTracks()
+          .forEach((track) => (track.enabled = false));
+      }
+
+      setMicEnabled(micState);
+
+      if (joined) {
+        socketRef.current.emit("mic-toggle", {
+          roomId,
+          mic: micState,
+        });
+      }
+    } catch (err) {
+      console.error(err);
     }
   };
 
   // Handle local video toggle
-  const handleVideoToggle = (videoState: boolean) => {
-    if (joined && roomId) {
-      socketRef.current.emit("video-toggle", { roomId, video: videoState });
+  const handleVideoToggle = async (videoState: boolean) => {
+    try {
+      if (videoState) {
+        // First time camera is enabled
+        if (
+          !localStreamRef.current ||
+          localStreamRef.current.getVideoTracks().length === 0
+        ) {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+
+          const videoTrack = stream.getVideoTracks()[0];
+
+          // If we already have a stream (mic), just add the video track
+          if (localStreamRef.current) {
+            localStreamRef.current.addTrack(videoTrack);
+          } else {
+            localStreamRef.current = stream;
+          }
+
+          // Show my own camera
+          if (localVideoRef.current) {
+            localVideoRef.current.srcObject = localStreamRef.current;
+          }
+
+          // Add video track to all existing peers
+          peersRef.current.forEach((peer) => {
+            const alreadyAdded = peer
+              .getSenders()
+              .some((sender) => sender.track?.kind === "video");
+
+            if (!alreadyAdded) {
+              peer.addTrack(videoTrack, localStreamRef.current!);
+            }
+          });
+        } else {
+          // Camera already exists, just enable it
+          localStreamRef.current
+            .getVideoTracks()
+            .forEach((track) => (track.enabled = true));
+        }
+      } else {
+        // Turn camera OFF
+        localStreamRef.current
+          ?.getVideoTracks()
+          .forEach((track) => (track.enabled = false));
+      }
+
+      setVideoEnabled(videoState);
+
+      if (joined) {
+        socketRef.current.emit("video-toggle", {
+          roomId,
+          video: videoState,
+        });
+      }
+    } catch (err) {
+      console.error(err);
     }
   };
 
+  const totalParticipants = remoteStreams.size + 1;
+
+let gridCols = "grid-cols-1";
+
+if (totalParticipants >= 2 && totalParticipants <= 4) {
+  gridCols = "grid-cols-2";
+} else if (totalParticipants >= 5 && totalParticipants <= 9) {
+  gridCols = "grid-cols-3";
+} else if (totalParticipants >= 10) {
+  gridCols = "grid-cols-4";
+}
+  
   return (
     <div className="flex flex-col min-h-screen">
       <RoomHeader
@@ -509,10 +619,74 @@ export function RoomPage() {
         </main>
         
         <aside className="col-span-12 md:col-span-3 flex flex-col gap-3 min-h-0">
+
           <CopilotPanel />
-          <TeamChatPanel messages={messages} onSendMessage={handleSendMessage} />
+
+          {/* Video Section */}
+          <div className="relative aspect-video overflow-hidden rounded-lg bg-black border border-white/10">
+
+  <div className="flex items-center justify-between mb-3">
+    <h3 className="text-sm font-semibold">
+      Video Call
+    </h3>
+
+    <span className="text-xs text-muted-foreground">
+      {remoteStreams.size + 1} participants
+    </span>
+  </div>
+
+  <div
+    className="
+      flex-1
+      overflow-y-auto
+      pr-1
+    "
+  >
+    <div className={`grid ${gridCols} gap-2`}>
+
+      {/* My Video */}
+
+      <div className="relative aspect-video overflow-hidden rounded-xl bg-black border border-white/10">
+
+        <video
+          ref={localVideoRef}
+          autoPlay
+          muted
+          playsInline
+          className="w-full h-full object-cover"
+        />
+
+        <div className="absolute bottom-2 left-2 rounded bg-black/70 px-2 py-1 text-xs text-white backdrop-blur">
+          You
+        </div>
+
+      </div>
+
+      {/* Remote Videos */}
+
+      {Array.from(remoteStreams.entries()).map(([id, stream]) => (
+        <RemoteVideo
+          key={id}
+          stream={stream}
+          username={
+            onlineUsers.find((u) => u.socketId === id)?.username ?? "Unknown"
+          }
+        />
+      ))}
+
+    </div>
+  </div>
+
+</div>
+
+          <TeamChatPanel
+              messages={messages}
+              onSendMessage={handleSendMessage}
+          />
+
         </aside>
       </div>
     </div>
+    
   );
 }
